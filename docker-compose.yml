@@ -1,0 +1,407 @@
+# Docker Compose configuration with profiles, extends, and optimised depends_on
+# Following Docker Compose best practices from Context7 research
+
+# Common configuration anchors
+x-mysql-environment: &mysql-env
+  MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpass}
+  MYSQL_USER: ${MYSQL_USER:-app_user}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:-password}
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-healthcheck-mysql: &mysql-healthcheck
+  test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+  timeout: 20s
+  retries: 10
+  interval: 30s
+
+x-healthcheck-redis: &redis-healthcheck
+  test: ["CMD", "redis-cli", "ping"]
+  interval: 30s
+  timeout: 10s
+  retries: 3
+
+services:
+  # Laravel Application - Core Service
+  laravel:
+    build:
+      context: ./src/laravel
+      dockerfile: Dockerfile
+      target: ${DOCKER_TARGET:-development}
+    container_name: laravel-app
+    restart: unless-stopped
+    ports:
+      - "${LARAVEL_PORT:-8000}:8000"
+    volumes:
+      - ./src/laravel:/var/www/html
+      - ./docker/php/php.ini:/usr/local/etc/php/php.ini
+      - ./docker/php/opcache.ini:/usr/local/etc/php/conf.d/opcache.ini
+    environment:
+      - APP_ENV=${APP_ENV:-local}
+      - APP_DEBUG=${APP_DEBUG:-true}
+      - DB_CONNECTION=mysql
+      - DB_HOST=mysql
+      - DB_PORT=3306
+      - DB_DATABASE=${LARAVEL_DB_NAME:-laravel}
+      - DB_USERNAME=${MYSQL_USER:-app_user}
+      - DB_PASSWORD=${MYSQL_PASSWORD:-password}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - WORDPRESS_API_URL=http://wordpress
+      - JWT_SECRET=${JWT_SECRET}
+    depends_on:
+      mysql:
+        condition: service_healthy
+        restart: true
+      redis:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "php", "artisan", "tinker", "--execute=echo 'Laravel OK'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '1.0'
+        reservations:
+          memory: 256M
+          cpus: '0.5'
+    logging: *default-logging
+    networks:
+      - app-network
+    profiles:
+      - development
+      - production
+
+  # WordPress Application - Headless CMS
+  wordpress:
+    build:
+      context: ./src/wordpress
+      dockerfile: Dockerfile
+      target: ${DOCKER_TARGET:-development}
+    container_name: wordpress-app
+    restart: unless-stopped
+    ports:
+      - "${WORDPRESS_PORT:-8080}:80"
+    volumes:
+      - ./src/wordpress/themes:/var/www/html/wp-content/themes
+      - ./src/wordpress/plugins:/var/www/html/wp-content/plugins
+      - ./src/wordpress/uploads:/var/www/html/wp-content/uploads
+      - ./docker/wordpress/uploads.ini:/usr/local/etc/php/conf.d/uploads.ini
+      - ./docker/wordpress/wp-config-extra.php:/var/www/html/wp-config-extra.php
+    environment:
+      - WORDPRESS_DB_HOST=mysql
+      - WORDPRESS_DB_NAME=${WP_DB_NAME:-wordpress}
+      - WORDPRESS_DB_USER=${WP_DB_USER:-wp_user}
+      - WORDPRESS_DB_PASSWORD=${WP_DB_PASSWORD:-password}
+      - WORDPRESS_AUTH_KEY=${WP_AUTH_KEY}
+      - WORDPRESS_SECURE_AUTH_KEY=${WP_SECURE_AUTH_KEY}
+      - WORDPRESS_LOGGED_IN_KEY=${WP_LOGGED_IN_KEY}
+      - WORDPRESS_NONCE_KEY=${WP_NONCE_KEY}
+      - WORDPRESS_AUTH_SALT=${WP_AUTH_SALT}
+      - WORDPRESS_SECURE_AUTH_SALT=${WP_SECURE_AUTH_SALT}
+      - WORDPRESS_LOGGED_IN_SALT=${WP_LOGGED_IN_SALT}
+      - WORDPRESS_NONCE_SALT=${WP_NONCE_SALT}
+      - JWT_AUTH_SECRET_KEY=${JWT_SECRET}
+      - WP_REDIS_HOST=redis
+      - WP_REDIS_PORT=6379
+    depends_on:
+      mysql:
+        condition: service_healthy
+        restart: true
+      redis:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/wp-admin/admin-ajax.php"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '1.0'
+        reservations:
+          memory: 256M
+          cpus: '0.5'
+    logging: *default-logging
+    networks:
+      - app-network
+    profiles:
+      - development
+      - production
+
+  # MySQL Database - Production Ready
+  mysql:
+    image: mysql:8.0
+    container_name: mysql-db
+    restart: unless-stopped
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/my.cnf:/etc/mysql/conf.d/custom.cnf
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d
+    environment:
+      <<: *mysql-env
+      MYSQL_DATABASE: ${LARAVEL_DB_NAME:-laravel}
+    command: --default-authentication-plugin=mysql_native_password
+    healthcheck: *mysql-healthcheck
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '2.0'
+        reservations:
+          memory: 512M
+          cpus: '1.0'
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      - app-network
+    profiles:
+      - development
+      - production
+
+  # Redis Cache - High Performance
+  redis:
+    image: redis:7-alpine
+    container_name: redis-cache
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf
+    command: redis-server /usr/local/etc/redis/redis.conf
+    healthcheck: *redis-healthcheck
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+        reservations:
+          memory: 128M
+          cpus: '0.25'
+    logging: *default-logging
+    networks:
+      - app-network
+    profiles:
+      - development
+      - production
+
+  # Nginx Reverse Proxy - Production Optional
+  nginx:
+    image: nginx:alpine
+    container_name: nginx-proxy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf
+      - ./docker/nginx/sites:/etc/nginx/conf.d
+      - ./docker/ssl:/etc/ssl/certs
+      - ./src/wordpress/uploads:/var/www/uploads
+    depends_on:
+      laravel:
+        condition: service_started
+        restart: true
+      wordpress:
+        condition: service_started
+        restart: true
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.5'
+        reservations:
+          memory: 64M
+          cpus: '0.25'
+    logging: *default-logging
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - app-network
+    profiles:
+      - production
+
+  # Testing Services - TDD Support
+  test-runner:
+    build:
+      context: ./src/laravel
+      dockerfile: Dockerfile
+      target: testing
+    container_name: test-runner
+    restart: unless-stopped
+    volumes:
+      - ./src/laravel:/var/www/html
+      - ./tests:/var/www/html/tests
+      - ./docker/php/php-testing.ini:/usr/local/etc/php/php.ini
+    environment:
+      - APP_ENV=testing
+      - APP_DEBUG=true
+      - DB_CONNECTION=mysql
+      - DB_HOST=mysql-test
+      - DB_PORT=3306
+      - DB_DATABASE=laravel_test
+      - DB_USERNAME=${MYSQL_USER:-app_user}
+      - DB_PASSWORD=${MYSQL_PASSWORD:-password}
+      - REDIS_HOST=redis-test
+      - WORDPRESS_API_URL=http://wordpress-test
+    depends_on:
+      mysql-test:
+        condition: service_started
+        restart: true
+      redis-test:
+        condition: service_started
+        restart: true
+    networks:
+      - test-network
+    profiles:
+      - testing
+
+  mysql-test:
+    image: mysql:8.0
+    container_name: mysql-test
+    environment:
+      <<: *mysql-env
+      MYSQL_DATABASE: laravel_test
+    command: --default-authentication-plugin=mysql_native_password
+    tmpfs:
+      - /var/lib/mysql
+    networks:
+      - test-network
+    profiles:
+      - testing
+
+  redis-test:
+    image: redis:7-alpine
+    container_name: redis-test
+    tmpfs:
+      - /data
+    networks:
+      - test-network
+    profiles:
+      - testing
+
+  wordpress-test:
+    build:
+      context: ./src/wordpress
+      dockerfile: Dockerfile
+      target: testing
+    container_name: wordpress-test
+    restart: unless-stopped
+    volumes:
+      - ./src/wordpress/themes:/var/www/html/wp-content/themes
+      - ./src/wordpress/plugins:/var/www/html/wp-content/plugins
+    environment:
+      - WORDPRESS_DB_HOST=mysql-test
+      - WORDPRESS_DB_NAME=wordpress_test
+      - WORDPRESS_DB_USER=${WP_DB_USER:-wp_user}
+      - WORDPRESS_DB_PASSWORD=${WP_DB_PASSWORD:-password}
+    depends_on:
+      mysql-test:
+        condition: service_started
+        restart: true
+    networks:
+      - test-network
+    profiles:
+      - testing
+
+  # Development Tools - Optional Services
+  lighthouse:
+    image: patrickhulce/lhci-server:latest
+    container_name: lighthouse-ci
+    restart: unless-stopped
+    ports:
+      - "9001:9001"
+    environment:
+      - LHCI_MOUNT_DIR=/data
+    volumes:
+      - lighthouse_data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+        reservations:
+          memory: 128M
+          cpus: '0.25'
+    networks:
+      - app-network
+    profiles:
+      - testing
+      - development
+      - monitoring
+
+  # Database Administration - Development Only
+  adminer:
+    image: adminer:latest
+    container_name: adminer-db
+    restart: unless-stopped
+    ports:
+      - "8081:8080"
+    environment:
+      - ADMINER_DEFAULT_SERVER=mysql
+    depends_on:
+      mysql:
+        condition: service_healthy
+        restart: true
+    networks:
+      - app-network
+    profiles:
+      - development
+      - debugging
+
+  # Redis Commander - Development Only
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: redis-commander
+    restart: unless-stopped
+    ports:
+      - "8082:8081"
+    environment:
+      - REDIS_HOSTS=local:redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+        restart: true
+    networks:
+      - app-network
+    profiles:
+      - development
+      - debugging
+
+volumes:
+  mysql_data:
+    driver: local
+  redis_data:
+    driver: local
+  lighthouse_data:
+    driver: local
+
+networks:
+  app-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+  test-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.0.0/16

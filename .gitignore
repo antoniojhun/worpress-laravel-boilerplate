@@ -1,0 +1,51 @@
+# Environment and configuration
+.env
+.env.*
+!.env.example
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Dependencies
+node_modules/
+vendor/
+
+# Lock files (regenerated from package.json/composer.json)
+package-lock.json
+composer.lock
+
+# Build outputs
+public/build/
+public/hot
+public/storage
+
+# Logs and temporary files
+*.log
+*.pid
+tmp/
+temp/
+
+# Docker
+docker-compose.override.yml
+
+# Test results
+tests/results/
+coverage/
+*.xml
+junit.xml
+
+# Backups
+backups/
+*.sql
+*.bak
+
+# Git configuration (keep local)
+.gitmessage

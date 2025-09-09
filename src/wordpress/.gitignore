@@ -1,0 +1,48 @@
+# WordPress specific gitignore
+
+# Core WordPress files
+wp-admin/
+wp-includes/
+wp-content/index.php
+wp-content/languages/
+wp-content/upgrade/
+wp-content/uploads/
+index.php
+license.txt
+readme.html
+wp-activate.php
+wp-blog-header.php
+wp-comments-post.php
+wp-config-sample.php
+wp-cron.php
+wp-links-opml.php
+wp-load.php
+wp-login.php
+wp-mail.php
+wp-settings.php
+wp-signup.php
+wp-trackback.php
+xmlrpc.php
+
+# WordPress configuration
+wp-config.php
+.htaccess
+
+# Plugins (include only custom plugins)
+wp-content/plugins/
+!wp-content/plugins/.gitkeep
+
+# Themes (include only custom themes)
+wp-content/themes/
+!wp-content/themes/.gitkeep
+
+# WordPress cache
+wp-content/cache/
+wp-content/backups/
+
+# WordPress updates
+*.tmp
+
+# Log files
+error_log
+access_log

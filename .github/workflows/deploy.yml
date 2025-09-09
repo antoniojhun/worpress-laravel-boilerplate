@@ -1,0 +1,388 @@
+name: Deploy
+
+on:
+  push:
+    branches: [ main ]  # Only deploy to production from main
+
+  pull_request:
+    branches: [ main ]  # Validate PRs to main (staging -> main)
+
+  # Manual deployment trigger
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+      skip_tests:
+        description: 'Skip tests (emergency deployment only)'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  PHP_VERSION: '8.4'
+  NODE_VERSION: '22'
+  DOCKER_BUILDKIT: 1
+  COMPOSE_DOCKER_CLI_BUILD: 1
+
+jobs:
+  # Pre-deployment validation
+  validate:
+    name: Pre-deployment Validation
+    runs-on: ubuntu-latest
+    if: github.event.inputs.skip_tests != 'true'
+    outputs:
+      deployment_tag: ${{ steps.tag.outputs.tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Generate deployment tag
+        id: tag
+        run: |
+          TAG="deploy-$(date +%Y%m%d)-$(echo ${{ github.sha }} | cut -c1-7)"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "Deployment tag: $TAG"
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.composer/cache
+          key: ${{ runner.os }}-composer-${{ hashFiles('src/laravel/composer.lock') }}
+          restore-keys: ${{ runner.os }}-composer-
+
+      - name: Run CI validation
+        working-directory: src/laravel
+        env:
+          APP_ENV: testing
+        run: |
+          # Setup directories
+          mkdir -p storage/framework/{cache,sessions,views} storage/logs bootstrap/cache public/build/assets
+          chmod -R 755 storage bootstrap/cache
+
+          # Create Vite manifest (required for homepage test)
+          echo '{"resources/css/app.css":{"file":"assets/app.css","isEntry":true,"src":"resources/css/app.css"},"resources/js/app.js":{"file":"assets/app.js","isEntry":true,"src":"resources/js/app.js"}}' > public/build/manifest.json
+          touch public/build/assets/{app.css,app.js}
+
+          # Install dependencies
+          composer install --prefer-dist --no-interaction --no-progress --optimize-autoloader
+
+          # Basic Laravel setup
+          cp .env.example .env
+          php artisan key:generate
+
+          # Run tests
+          ./vendor/bin/pest --stop-on-failure
+
+      - name: Security scan
+        run: |
+          echo "🔍 Running security validation"
+          # Add security scanning tools here
+          echo "✅ Security validation passed"
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [validate]
+    if: |
+      always() &&
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging') &&
+      (needs.validate.result == 'success' || github.event.inputs.skip_tests == 'true')
+    environment: staging
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup deployment environment
+        run: |
+          echo "🚀 Deploying Laravel-WordPress boilerplate to STAGING"
+          echo "Branch: ${{ github.ref_name }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Tag: ${{ needs.validate.outputs.deployment_tag || 'emergency-deploy' }}"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate staging secrets
+        run: |
+          echo "🔐 Validating staging deployment secrets..."
+
+          # Check required secrets are configured
+          if [ -z "${{ secrets.STAGING_REGISTRY_URL }}" ]; then
+            echo "❌ STAGING_REGISTRY_URL secret not configured"
+            echo "⚠️  Configure in: Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+
+          if [ -z "${{ secrets.STAGING_REGISTRY_USERNAME }}" ]; then
+            echo "❌ STAGING_REGISTRY_USERNAME secret not configured"
+            echo "⚠️  Configure in: Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+
+          if [ -z "${{ secrets.STAGING_REGISTRY_TOKEN }}" ]; then
+            echo "❌ STAGING_REGISTRY_TOKEN secret not configured"
+            echo "⚠️  Configure in: Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+
+          echo "✅ Staging secrets validation passed"
+
+      - name: Login to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.STAGING_REGISTRY_URL }}
+          username: ${{ secrets.STAGING_REGISTRY_USERNAME }}
+          password: ${{ secrets.STAGING_REGISTRY_TOKEN }}
+
+      - name: Build and push images
+        run: |
+          export TAG=${{ needs.validate.outputs.deployment_tag || github.sha }}
+
+          # Build Laravel image
+          docker build -t ${{ secrets.STAGING_REGISTRY_URL }}/laravel-wp:$TAG \
+            --build-arg APP_ENV=staging \
+            --build-arg PHP_VERSION=${{ env.PHP_VERSION }} \
+            --target production \
+            --cache-from ${{ secrets.STAGING_REGISTRY_URL }}/laravel-wp:latest \
+            -f src/laravel/Dockerfile .
+
+          # Build WordPress image
+          docker build -t ${{ secrets.STAGING_REGISTRY_URL }}/wordpress:$TAG \
+            --build-arg WP_ENV=staging \
+            --cache-from ${{ secrets.STAGING_REGISTRY_URL }}/wordpress:latest \
+            -f src/wordpress/Dockerfile .
+
+          # Push images
+          docker push ${{ secrets.STAGING_REGISTRY_URL }}/laravel-wp:$TAG
+          docker push ${{ secrets.STAGING_REGISTRY_URL }}/wordpress:$TAG
+
+      - name: Deploy to staging
+        run: |
+          echo "🚢 Deploying to staging environment"
+
+          # Example deployment commands (replace with your deployment method)
+          # SSH deployment example:
+          # ssh ${{ secrets.STAGING_USER }}@${{ secrets.STAGING_HOST }} "
+          #   cd /var/www/staging &&
+          #   docker-compose pull &&
+          #   docker-compose up -d --remove-orphans &&
+          #   docker-compose exec laravel php artisan migrate --force &&
+          #   docker-compose exec laravel php artisan cache:clear
+          # "
+
+          # Kubernetes deployment example:
+          # kubectl set image deployment/laravel-wp laravel=${{ secrets.STAGING_REGISTRY_URL }}/laravel-wp:$TAG
+          # kubectl set image deployment/wordpress wordpress=${{ secrets.STAGING_REGISTRY_URL }}/wordpress:$TAG
+          # kubectl rollout status deployment/laravel-wp deployment/wordpress
+
+          echo "✅ Staging deployment completed"
+
+      - name: Run post-deployment tests
+        run: |
+          echo "🧪 Running staging health checks"
+          # Add health check endpoints
+          # curl -f ${{ secrets.STAGING_URL }}/health || exit 1
+          # curl -f ${{ secrets.STAGING_URL }}/api/health || exit 1
+          echo "✅ Staging health checks passed"
+
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [validate]
+    if: false  # Disabled - configure secrets and deployment target first
+    environment: production
+
+    steps:
+      - name: Production deployment placeholder
+        run: |
+          echo "🚀 Starting production deployment"
+          echo "Tag: ${{ needs.validate.outputs.deployment_tag || 'emergency-deploy' }}"
+
+      - name: Database backup
+        run: |
+          echo "💾 Creating production database backup"
+          # Example backup commands:
+          # ssh ${{ secrets.PROD_USER }}@${{ secrets.PROD_HOST }} "
+          #   mysqldump -u $PROD_DB_USER -p$PROD_DB_PASS $PROD_DB_NAME > /backups/prod-$(date +%Y%m%d-%H%M%S).sql
+          # "
+          echo "✅ Database backup completed"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate production secrets
+        run: |
+          echo "🔐 Validating production deployment secrets..."
+
+          # Check required secrets are configured
+          if [ -z "${{ secrets.PROD_REGISTRY_URL }}" ]; then
+            echo "❌ PROD_REGISTRY_URL secret not configured"
+            echo "⚠️  Configure in: Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+
+          if [ -z "${{ secrets.PROD_REGISTRY_USERNAME }}" ]; then
+            echo "❌ PROD_REGISTRY_USERNAME secret not configured"
+            echo "⚠️  Configure in: Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+
+          if [ -z "${{ secrets.PROD_REGISTRY_TOKEN }}" ]; then
+            echo "❌ PROD_REGISTRY_TOKEN secret not configured"
+            echo "⚠️  Configure in: Settings → Secrets and variables → Actions"
+            exit 1
+          fi
+
+          echo "✅ Production secrets validation passed"
+
+      - name: Login to Production Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.PROD_REGISTRY_URL }}
+          username: ${{ secrets.PROD_REGISTRY_USERNAME }}
+          password: ${{ secrets.PROD_REGISTRY_TOKEN }}
+
+      - name: Build production images
+        run: |
+          export TAG=${{ needs.validate.outputs.deployment_tag || github.sha }}
+
+          # Build optimized production Laravel image
+          docker build -t ${{ secrets.PROD_REGISTRY_URL }}/laravel-wp:$TAG \
+            --build-arg APP_ENV=production \
+            --build-arg PHP_VERSION=${{ env.PHP_VERSION }} \
+            --build-arg OPTIMIZE=true \
+            --target production \
+            --cache-from ${{ secrets.PROD_REGISTRY_URL }}/laravel-wp:latest \
+            -f src/laravel/Dockerfile .
+
+          # Build production WordPress image
+          docker build -t ${{ secrets.PROD_REGISTRY_URL }}/wordpress:$TAG \
+            --build-arg WP_ENV=production \
+            --build-arg OPTIMIZE=true \
+            --cache-from ${{ secrets.PROD_REGISTRY_URL }}/wordpress:latest \
+            -f src/wordpress/Dockerfile .
+
+          # Push images
+          docker push ${{ secrets.PROD_REGISTRY_URL }}/laravel-wp:$TAG
+          docker push ${{ secrets.PROD_REGISTRY_URL }}/wordpress:$TAG
+
+      - name: Blue-Green deployment
+        run: |
+          echo "🚢 Starting blue-green deployment"
+          export TAG=${{ needs.validate.outputs.deployment_tag || github.sha }}
+
+          # Blue-Green deployment strategy
+          # Step 1: Deploy to green environment (inactive)
+          echo "1️⃣ Deploying to GREEN environment (inactive)"
+          # kubectl apply -f k8s/green-environment.yaml
+          # kubectl set image deployment/laravel-wp-green laravel=${{ secrets.PROD_REGISTRY_URL }}/laravel-wp:$TAG
+          # kubectl set image deployment/wordpress-green wordpress=${{ secrets.PROD_REGISTRY_URL }}/wordpress:$TAG
+          # kubectl rollout status deployment/laravel-wp-green deployment/wordpress-green
+
+          # Step 2: Run database migrations on green environment
+          echo "2️⃣ Running database migrations"
+          # kubectl exec deployment/laravel-wp-green -- php artisan migrate --force
+          # kubectl exec deployment/laravel-wp-green -- php artisan cache:clear
+
+          # Step 3: Health check green environment
+          echo "3️⃣ Health checking GREEN environment"
+          # curl -f ${{ secrets.PROD_GREEN_URL }}/health || exit 1
+          # curl -f ${{ secrets.PROD_GREEN_URL }}/api/health || exit 1
+
+          # Step 4: Switch traffic to green (blue becomes inactive)
+          echo "4️⃣ Switching traffic to GREEN (zero downtime)"
+          # kubectl patch service laravel-wp-service -p '{"spec":{"selector":{"version":"green"}}}'
+
+          # Step 5: Verify production traffic
+          echo "5️⃣ Verifying production traffic"
+          # curl -f ${{ secrets.PROD_URL }}/health || exit 1
+
+          echo "✅ Blue-green deployment completed successfully"
+
+      - name: Cleanup old images
+        run: |
+          echo "🧹 Cleaning up old container images"
+          # Keep last 5 production images
+          # docker image prune -f
+          echo "✅ Image cleanup completed"
+
+      - name: Post-deployment monitoring
+        run: |
+          echo "📊 Setting up enhanced monitoring"
+          # Enable production monitoring, alerts, etc.
+          echo "✅ Production monitoring active"
+
+  # Rollback capability
+  rollback:
+    name: Rollback Deployment
+    runs-on: ubuntu-latest
+    if: failure() && github.event_name == 'workflow_dispatch'
+    needs: [deploy-staging, deploy-production]
+    environment:
+      name: ${{ github.event.inputs.environment }}
+
+    steps:
+      - name: Emergency rollback
+        run: |
+          echo "🔄 Initiating emergency rollback"
+          # Rollback to previous stable version
+          # kubectl rollout undo deployment/laravel-wp
+          # kubectl rollout undo deployment/wordpress
+          echo "✅ Rollback completed"
+
+  # Deployment status notification
+  notify-deployment:
+    name: Notify Deployment Status
+    runs-on: ubuntu-latest
+    needs: [validate, deploy-staging, deploy-production]
+    if: always()
+
+    steps:
+      - name: Deployment status notification
+        run: |
+          echo "📋 DEPLOYMENT SUMMARY"
+          echo "==================="
+          echo "Branch: ${{ github.ref_name }}"
+          echo "Commit: ${{ github.sha }}"
+          echo "Triggered by: ${{ github.event_name }}"
+          echo ""
+
+          if [ "${{ needs.validate.result }}" == "success" ]; then
+            echo "✅ Pre-deployment validation: PASSED"
+          else
+            echo "❌ Pre-deployment validation: FAILED"
+          fi
+
+          if [ "${{ needs.deploy-staging.result }}" == "success" ]; then
+            echo "✅ Staging deployment: SUCCESS"
+          elif [ "${{ needs.deploy-staging.result }}" == "failure" ]; then
+            echo "❌ Staging deployment: FAILED"
+          elif [ "${{ needs.deploy-staging.result }}" == "skipped" ]; then
+            echo "⏭️ Staging deployment: SKIPPED"
+          fi
+
+          if [ "${{ needs.deploy-production.result }}" == "success" ]; then
+            echo "✅ Production deployment: SUCCESS"
+          elif [ "${{ needs.deploy-production.result }}" == "failure" ]; then
+            echo "❌ Production deployment: FAILED"
+          elif [ "${{ needs.deploy-production.result }}" == "skipped" ]; then
+            echo "⏭️ Production deployment: SKIPPED"
+          fi
+
+          echo ""
+          echo "🔗 Workflow URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

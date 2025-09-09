@@ -1,0 +1,91 @@
+# Pre-commit configuration
+
+exclude: |
+  (?x)^(
+    .*\.min\.(js|css)$|
+    node_modules/.*|
+    vendor/.*|
+    storage/.*|
+    bootstrap/cache/.*|
+    public/build/.*|
+    \.env.*|
+    tests/results/.*|
+    .*\.lock$|
+    package-lock\.json$|
+    composer\.lock$
+  )$
+
+fail_fast: true
+minimum_pre_commit_version: 3.6.0
+
+repos:
+  # Security
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.22.1
+    hooks:
+      - id: gitleaks
+        name: "Security scan"
+
+  # File quality
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+        name: "Remove trailing whitespace"
+      - id: end-of-file-fixer
+        name: "Fix end of files"
+      - id: check-merge-conflict
+        name: "Detect conflict markers"
+      - id: check-case-conflict
+        name: "Check case sensitivity"
+      - id: check-added-large-files
+        name: "Block large files"
+        args: ['--maxkb=5000']
+      - id: mixed-line-ending
+        name: "Fix line endings"
+        args: ['--fix=lf']
+
+  # Validation
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-json
+        name: "Validate JSON"
+      - id: check-yaml
+        name: "Validate YAML"
+        exclude: \.github/workflows/.*\.ya?ml$
+
+  # PHP
+  - repo: local
+    hooks:
+      - id: php-lint
+        name: "PHP syntax check"
+        entry: bash -c 'for f in "$@"; do php -l "$f" || exit 1; done' --
+        language: system
+        files: \.php$
+        pass_filenames: true
+
+      - id: laravel-pint
+        name: "PHP formatting"
+        entry: >-
+          bash -c "
+            if (docker compose exec -T api true >/dev/null 2>&1); then
+              docker compose exec -T api vendor/bin/pint --test
+            elif (docker-compose exec -T api true >/dev/null 2>&1); then
+              docker-compose exec -T api vendor/bin/pint --test
+            else
+              echo '❌ Laravel container not running. Please start it with: make start'
+              echo '   Cannot validate PHP code formatting without container.'
+              exit 1
+            fi
+          "
+        language: system
+        files: src/laravel/.*\.php$
+        pass_filenames: false
+
+  # JavaScript (disabled - Node.js not in API container)
+  # - repo: local
+  #   hooks:
+  #     - id: eslint
+  #       name: "🟨 js · ESLint validation"
+  #       entry: bash -c 'echo "⚠️  ESLint disabled - Node.js not available in API container"'
